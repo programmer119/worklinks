@@ -81,18 +81,19 @@ function partnerAwardSummaryText(){
  if(keys.length===2)return keys.map(k=>PARTNER_AWARD_LABELS[k]).join(' + ');
  return keys.length+'개 방식 선택';
 }
+function partnerAwardAvailable(){return ['all','bid'].includes(partnerNoticeStage)}
 function syncPartnerAwardControl(){
  const panel=document.getElementById('partnerAwardFilter');
  if(!panel)return;
- const disabled=partnerNoticeStage!=='bid';
+ const disabled=!partnerAwardAvailable();
  panel.classList.toggle('disabled',disabled);
  if(disabled)panel.open=false;
  const trigger=panel.querySelector('summary');
  if(trigger){
   trigger.setAttribute('aria-disabled',disabled?'true':'false');
-  trigger.title=disabled?'발주계획·사전규격은 낙찰방식 미확정 · 입찰공고에서만 사용':
+  trigger.title=disabled?'발주계획·사전규격은 낙찰방식 미확정 · 전체 또는 입찰공고에서 사용':
    (partnerAwardFilters.size?Object.keys(PARTNER_AWARD_LABELS).filter(k=>partnerAwardFilters.has(k)).map(k=>PARTNER_AWARD_LABELS[k]).join(', '):
-    '모든 낙찰방식 표시 · 여러 항목 동시 선택 가능');
+    '모든 낙찰방식 표시 · 여러 항목 동시 선택 가능 · 선택 시 입찰공고만 표시');
  }
  const display=document.getElementById('partnerAwardSummary');
  if(display)display.textContent=partnerAwardSummaryText();
@@ -508,12 +509,13 @@ function combinedProcurementRows(){
  }
  const result=[],counts={bid:0,plan:0,prespec:0};
  for(const x of bidMap.values()){
-  if(!keep(x)||normalized&&!jobSearchNormalized([x.title,x.org,x.id,x.noticeNumber,x.subject,x.type].join(' ')).includes(normalized))continue;
+  if(!partnerBidMatchesNewFilters(x)||normalized&&!jobSearchNormalized([x.title,x.org,x.id,x.noticeNumber,x.subject,x.type].join(' ')).includes(normalized))continue;
   if(!normalized&&typeof jobPartnerShowClosed==='boolean'&&
      (jobTimeInfo(x).key==='closed')!==jobPartnerShowClosed)continue;
   result.push({stage:'bid',row:x,posted:String(x.startAt||'')});counts.bid++;
  }
  for(const stage of ['plan','prespec']){
+  if(partnerAwardFilters.size)continue; // No verified award method at early stages.
   if(!normalized&&typeof jobPartnerShowClosed==='boolean'&&jobPartnerShowClosed)continue;
   if(prebidCache[stage].state!=='ready')continue;
   for(const x of prebidCache[stage].items){
@@ -534,9 +536,9 @@ function renderCombinedProcurementJobs(el){
  const fullBid=searchingBid?(jobSearchServerTotal!==null&&!jobSearchRemoteLoading):
   partnerAllBids.state==='ready'&&partnerAllBids.loaded>=partnerAllBids.total;
  const incomplete=!fullBid||
-  ['plan','prespec'].some(stage=>prebidCache[stage].state!=='ready');
+  (!partnerAwardFilters.size&&['plan','prespec'].some(stage=>prebidCache[stage].state!=='ready'));
  const names={plan:'발주계획',prespec:'사전규격'};
- const failures=['plan','prespec'].filter(stage=>prebidCache[stage].state==='error')
+ const failures=['plan','prespec'].filter(stage=>!partnerAwardFilters.size&&prebidCache[stage].state==='error')
   .map(stage=>names[stage]+' 조회 실패 · '+String(prebidCache[stage].error||''));
  if(partnerAllBids.state==='error')failures.unshift('입찰공고 조회 실패 · '+String(partnerAllBids.error||''));
  if(jobSearchRemoteError)failures.unshift('입찰공고 키워드 검색 실패 · '+jobSearchRemoteError);
@@ -545,13 +547,13 @@ function renderCombinedProcurementJobs(el){
  if(count)count.textContent=rows.length+'건'+(incomplete?' · 일부':'');
  const summary=document.getElementById('partnerSummary');
  if(summary)summary.textContent=types+(incomplete?' · 수집된 목록 일부만 표시 중':'')+
-  (term?' · 세 단계 통합 키워드 검색':' · 등록 최신순');
+  (partnerAwardFilters.size?' · 낙찰방식 선택: 입찰공고만 표시':(term?' · 세 단계 통합 키워드 검색':' · 등록 최신순'));
  const detail=document.getElementById('jobDecisionSummary');
  if(detail)detail.textContent=incomplete?
   '입찰공고 '+(searchingBid?(jobSearchServerTotal===null?'검색 결과 미확인':jobSearchRemote.length+' / '+jobSearchServerTotal+'건 검색'):
    partnerAllBids.loaded+' / '+partnerAllBids.total+'건 저장 DB 확인 (필요 시 더 보기)')+' · '+
-  ['plan','prespec'].map(stage=>names[stage]+' '+(prebidCache[stage].state==='ready'?prebidCache[stage].total+'건 확인':'조회 '+prebidCache[stage].state)).join(' · '):
-  '입찰공고·발주계획·사전규격 통합 목록 확인 완료 · '+types;
+  (partnerAwardFilters.size?'발주계획·사전규격 제외 (낙찰방식 미확정)':['plan','prespec'].map(stage=>names[stage]+' '+(prebidCache[stage].state==='ready'?prebidCache[stage].total+'건 확인':'조회 '+prebidCache[stage].state)).join(' · ')):
+  (partnerAwardFilters.size?'낙찰방식 필터 적용 · 발주계획·사전규격 제외 · ':'입찰공고·발주계획·사전규격 통합 목록 확인 완료 · ')+types;
  for(const id of ['jobMissingInfo'])document.getElementById(id)?.replaceChildren();
  const filter=document.getElementById('jobVerdictFilter');if(filter){filter.hidden=false;filter.classList?.add?.('job-sort-only');}
  const closed=document.getElementById('closedJobCount');if(closed)closed.textContent='';
