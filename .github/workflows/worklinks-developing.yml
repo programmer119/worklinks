@@ -5,6 +5,7 @@ on:
     paths:
       - 'scripts/collect_developing.py'
       - 'tests/verify_developing_live.py'
+      - 'tests/test_ungm_http.py'
       - '.github/workflows/worklinks-developing.yml'
   schedule:
     - cron: '41 1,7,13,19 * * *'
@@ -28,9 +29,8 @@ jobs:
         run: |
           python3 -m pip install pycountry beautifulsoup4
           python3 -m py_compile scripts/collect_developing.py
+          python3 tests/test_ungm_http.py
       - name: Collect official sources without browsers
-        env:
-          UNGM_ACCESS_TOKEN: ${{ secrets.UNGM_ACCESS_TOKEN }}
         run: python3 scripts/collect_developing.py --output developing-data-checkout/developing/notices.json
       - name: Publish isolated data branch
         working-directory: developing-data-checkout

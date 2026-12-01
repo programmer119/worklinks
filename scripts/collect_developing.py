@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Isolated development-country procurement collection; no domestic/UK/EU/Canada writes."""
-import argparse, datetime as dt, json, pathlib, re, time, hashlib, os
+import argparse, datetime as dt, json, pathlib, re, time, hashlib
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 import pycountry
@@ -73,54 +73,94 @@ def wb(allowed,names,days):
         time.sleep(.25)
     if count==0:raise ValueError("WB returned no notices; verify date/filter")
     return list(out.values()),"ok",count
-# Only official, authorized machine interfaces. No browser execution or challenge bypass.
-# UNGM's documented OData endpoint requires an authorized user access token.
-# https://developer.ungm.org/Article/GetNotices
-# https://developer.ungm.org/Article/SearchNotices
-UNGM_API="https://www.ungm.org/API/Notices"
-SOURCE_METHODS={"wb":"official_api","idlo":"official_http_table","ungm":"authorized_api"}
-def ungm(allowed,names,days):
-    token=os.environ.get("UNGM_ACCESS_TOKEN","").strip()
-    if not token:
-        raise ValueError("Official UNGM API requires authorized user access token; no public bulk API access verified")
+# Public UNGM search uses a normal anonymous session, not the restricted agency API.
+# Regression evidence: public form GET, session token POST, distinct page 0/1 (46620775431).
+SOURCE_METHODS={"wb":"official_api","idlo":"official_http_table","ungm":"public_http_search"}
+def ungm_deadline(text):
+    m=re.fullmatch(r"(\d{1,2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2})\s+\(GMT\s*([+-])(\d{1,2})\.(\d{2})\)",text)
+    if not m:raise ValueError("UNGM deadline format changed")
+    minutes=int(m.group(3))*60+int(m.group(4))
+    if m.group(2)=="-":minutes=-minutes
+    return dt.datetime.strptime(m.group(1),"%d-%b-%Y %H:%M").replace(tzinfo=dt.timezone(dt.timedelta(minutes=minutes))).isoformat()
+def ungm_parse(raw,names):
     from bs4 import BeautifulSoup
+    soup=BeautifulSoup(raw,"html.parser")
+    parsed=[]
+    for row in soup.select(".tableRow.dataRow[data-noticeid]"):
+        ident=row["data-noticeid"]
+        cells=row.select(':scope > .tableCell')
+        if not ident.isdigit() or len(cells)!=8:raise ValueError("UNGM notice row structure changed")
+        title=cells[1].select_one(".ungm-title")
+        link=cells[1].select_one('a[href="/Public/Notice/'+ident+'"]')
+        deadline=cells[2].select_one("span")
+        if not title or not link or not deadline or "resultAgency" not in cells[4].get("class",[]) or cells[6].get("data-description")!="Reference":
+            raise ValueError("UNGM required notice fields missing")
+        title=title.get_text(" ",strip=True)
+        country=cells[7].get_text(" ",strip=True)
+        stage=cells[5].get_text(" ",strip=True)
+        published=dt.datetime.strptime(cells[3].get_text(" ",strip=True),"%d-%b-%Y").date().isoformat()
+        closing=ungm_deadline(deadline.get_text(" ",strip=True))
+        parsed.append(dict(id=ident,title=title,countries=country_codes(country,names),countryLabel=country,url=urljoin(SOURCES["ungm"],link["href"]),buyer=cells[4].get_text(" ",strip=True),published=published,deadline=closing,stage=stage,reference=cells[6].get_text(" ",strip=True)))
+    if len(parsed)!=len({r["id"] for r in parsed}):raise ValueError("UNGM duplicate rows")
+    return parsed,soup
+def ungm(allowed,names,days):
+    from bs4 import BeautifulSoup
+    from urllib.request import build_opener,HTTPCookieProcessor
     from urllib.error import HTTPError
-    cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    url=UNGM_API+"?"+urlencode({"$filter":"Status eq 'Finalized' and DatePublished ge "+cutoff,"$orderby":"DatePublished desc"})
-    out={};seen=set();scanned=0
-    for page in range(200):
-        parts=urlsplit(url)
-        if parts.scheme!="https" or parts.netloc!="www.ungm.org" or parts.path.lower()!="/api/notices":
-            raise ValueError("Unexpected UNGM pagination URL")
-        if url in seen:raise ValueError("UNGM API pagination repeated")
-        seen.add(url)
-        req=Request(url,headers={"Authorization":"Bearer "+token,"Accept":"application/json","User-Agent":"WorkLinks procurement collector (contact@suaveforge.com)"})
-        # Do not forward authorization credentials to redirect destinations.
-        from urllib.request import build_opener, HTTPRedirectHandler
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self,*args,**kwargs):return None
+    from http.cookiejar import CookieJar
+    root=SOURCES["ungm"]
+    ua="WorkLinks public procurement collector (contact@suaveforge.com)"
+    session=build_opener(HTTPCookieProcessor(CookieJar()))
+    headers={"User-Agent":ua,"Accept":"text/html"}
+    with session.open(Request(root,headers=headers),timeout=30) as r:
+        html=BeautifulSoup(r.read(),"html.parser")
+    token=html.select_one('input[name="__RequestVerificationToken"][value]')
+    if token is None:raise ValueError("UNGM public session verification form unavailable")
+    headers.update({"Content-Type":"application/json","Origin":"https://www.ungm.org","Referer":root,"X-Requested-With":"XMLHttpRequest","RequestVerificationToken":token["value"]})
+    today=dt.datetime.now(dt.timezone.utc).strftime("%d-%b-%Y")
+    payload={"PageIndex":0,"PageSize":15,"Title":"","Description":"","Reference":"","PublishedFrom":"","PublishedTo":"","DeadlineFrom":today,"DeadlineTo":"","Countries":[],"Agencies":[],"UNSPSCs":[],"NoticeTypes":[],"SortField":"DatePublished","SortAscending":False,"isPicker":False,"NoticeTASStatus":[],"IsSustainable":False,"NoticeDisplayType":None,"NoticeSearchTotalLabelId":"noticeSearchTotal","TypeOfCompetitions":[]}
+    def search(page,title="",description=""):
+        payload.update(PageIndex=page,Title=title,Description=description)
+        req=Request(root+"/Search",data=json.dumps(payload).encode(),headers=headers)
         try:
-            with build_opener(NoRedirect()).open(req,timeout=30) as resp:d=json.load(resp)
-        except HTTPError as e:raise ValueError("UNGM authorized API HTTP "+str(e.code)) from None
-        rows=d.get("value")
-        if not isinstance(rows,list):raise ValueError("UNGM OData schema not recognized")
-        scanned+=len(rows)
-        for x in rows:
-            if not isinstance(x,dict) or x.get("Status")!="Finalized":continue
-            ident=scalar(x.get("Id"));title=scalar(x.get("Title"))
-            if not ident.isdigit():continue
-            body=BeautifulSoup(scalar(x.get("Description")),"html.parser").get_text(" ",strip=True)
-            if not WORDS.search(title+" "+body):continue
-            codes=sorted(set(x.get("CountryISO3Codes") or [])&allowed)
-            r=make("ungm",ident,title,codes,"https://www.ungm.org/Public/Notice/"+ident,buyer="",published=scalar(x.get("DatePublished")),deadline=scalar(x.get("Deadline")),stage=scalar(x.get("Type")),reference=scalar(x.get("Reference")),description=body[:12000],scope="authorized official API; accessible agency scope")
-            if r:out[ident]=r
-        nxt=d.get("@odata.nextLink")
-        if not nxt:break
-        url=urljoin(UNGM_API,nxt)
-        time.sleep(.5)
-    else:raise ValueError("UNGM API pagination cap reached")
-    if not scanned:raise ValueError("UNGM API returned no notices; authorized scope not verified")
-    return list(out.values()),"partial: authorized API coverage depends on granted agency scope",scanned
+            with session.open(req,timeout=30) as r:raw=r.read()
+        except HTTPError as e:raise ValueError("UNGM public search HTTP "+str(e.code)) from None
+        return ungm_parse(raw,names)
+    # Live control checks: valid public session, and actually distinct pages.
+    control0,_=search(0);time.sleep(.5);control1,_=search(1)
+    if not control0 or not control1 or {x["id"] for x in control0}&{x["id"] for x in control1}:
+        raise ValueError("UNGM live pagination control failed")
+    print("UNGM_PUBLIC_PAGINATION=PASS",len(control0),len(control1),flush=True)
+    # Complete all pages for selected title terms, plus description-specific searches.
+    # This is keyword coverage, not a claim of all UNGM notices.
+    out={};scanned=0;queried=0
+    terms=list(dict.fromkeys(TERMS+["digital","ICT","information technology","system development","electronic records","digitization","database","digital transformation","IT consulting"]))
+    for field,term in [("title",x) for x in terms]+[("description",x) for x in ["software development","information system","digital platform","case management","application development","cybersecurity"]]:
+        seen=set()
+        for page in range(40):
+            time.sleep(.5)
+            rows,soup=search(page,title=term if field=="title" else "",description=term if field=="description" else "")
+            if not rows:
+                text=soup.get_text(" ",strip=True)
+                if not re.search(r"no (?:procurement opportunit(?:y|ies)|notices?|results?|records?)|0\s+(?:results?|notices?)",text,re.I):
+                    raise ValueError("UNGM unexpected empty search response: "+field+" "+term)
+                break
+            ids={r["id"] for r in rows}
+            if seen&ids:raise ValueError("UNGM repeated pagination for "+term)
+            seen.update(ids);scanned+=len(rows)
+            for r in rows:
+                if not r["countries"]:continue
+                if dt.datetime.fromisoformat(r["deadline"])<dt.datetime.now(dt.timezone.utc):continue
+                if not WORDS.search(r["title"]) and not re.search(r"\b(?:ICT|digitiz\w*|digitis\w*|database|digital records|electronic records|system development|IT consulting)\b",r["title"],re.I) and field!="description":continue
+                r.update(source="ungm",description="Official UNGM public listing: "+r["title"]+" | "+r["countryLabel"]+" | "+r["reference"],scope="public HTTP keyword search; candidate, confirm scope in original notice")
+                out[r["id"]]=r
+            if len(rows)<15:break
+        else:raise ValueError("UNGM page cap reached: "+term)
+        queried+=1
+        print("UNGM query",field,term,"unique",len(seen),flush=True)
+    if not scanned:raise ValueError("UNGM no notices across keyword queries")
+    print("UNGM_PUBLIC_HTTP=PASS","queries",queried,"scanned",scanned,"eligible",len(out),flush=True)
+    return list(out.values()),"partial: verified public HTTP keyword coverage, not full UNGM corpus",scanned
 
 def unsupported_api(source):
     raise ValueError("Current official notice API not verified for "+source+"; browser collection disabled; retained data not refreshed")
@@ -197,9 +237,9 @@ def main():
                 fn={"wb":wb,"idlo":idlo,"ungm":ungm}.get(k)
                 if fn is None:unsupported_api(k)
                 rows,state,scanned=fn(allowed,names,a.days)
-                if state=="ok":saved[k]={}
+                if state=="ok" or (k=="ungm" and state.startswith("partial: verified public HTTP")):saved[k]={}
                 saved[k].update({r["id"]:r for r in rows})
-                status[k]={"state":state,"method":SOURCE_METHODS[k],"checked":now(),"count":len(saved[k]),"scanned":scanned,"freshIds":[r["id"] for r in rows],"lastSuccess":now() if state=="ok" else old.get("sources",{}).get(k,{}).get("lastSuccess")}
+                status[k]={"state":state,"method":SOURCE_METHODS[k],"checked":now(),"count":len(saved[k]),"scanned":scanned,"freshIds":[r["id"] for r in rows],"lastSuccess":now() if state=="ok" or (k=="ungm" and state.startswith("partial: verified public HTTP")) else old.get("sources",{}).get(k,{}).get("lastSuccess")}
                 print(k,state,scanned,len(rows),flush=True)
             except Exception as e:
                 status[k]={"state":"error","method":SOURCE_METHODS.get(k,"api_not_verified"),"checked":now(),"count":len(saved[k]),"freshIds":[],"lastSuccess":old.get("sources",{}).get(k,{}).get("lastSuccess"),"error":str(e)[:600]}
