@@ -182,6 +182,26 @@ vm.runInContext('loadPartnerAllBids()',ctx).then(async()=>{
  assert.equal(united.counts.bid,1);
  assert.equal(united.counts.plan,1);
  assert.equal(united.counts.prespec,1);
+ assert.equal(vm.runInContext('partnerAwardAvailable()',ctx),true);
+ for(const stage of ['bid','plan','prespec']){
+  vm.runInContext('partnerNoticeStage='+JSON.stringify(stage),ctx);
+  assert.equal(vm.runInContext('partnerAwardAvailable()',ctx),stage==='bid');
+ }
+ vm.runInContext("partnerNoticeStage='all';partnerAwardFilters.add('negotiation');",ctx);
+ ctx.jobSearchRemote[0].awardFieldsVerified=true;
+ ctx.jobSearchRemote[0].awardMethodCode='낙030005';
+ let awardResult=vm.runInContext('combinedProcurementRows()',ctx);
+ assert.equal(awardResult.result.length,1);
+ assert.equal(awardResult.counts.bid,1);
+ assert.equal(awardResult.counts.plan,0);
+ assert.equal(awardResult.counts.prespec,0);
+ vm.runInContext("partnerAwardFilters.clear();partnerAwardFilters.add('price');",ctx);
+ assert.equal(vm.runInContext('combinedProcurementRows().result.length',ctx),0);
+ vm.runInContext("partnerAwardFilters.add('negotiation');",ctx);
+ assert.equal(vm.runInContext('combinedProcurementRows().result.length',ctx),1);
+ vm.runInContext("partnerAwardFilters.clear()",ctx);
+ assert.equal(vm.runInContext('combinedProcurementRows().result.length',ctx),3);
+
  vm.runInContext('renderCombinedProcurementJobs',ctx)(el);
  assert.ok(el.innerHTML.includes('입찰공고'));
  assert.ok(el.innerHTML.includes('발주계획'));
